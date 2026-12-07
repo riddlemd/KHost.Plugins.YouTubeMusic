@@ -181,6 +181,9 @@ applies from the next one.
   short and fades down from wherever it got; a resume during a fade-out lets the pause land, then rises from silence.
   One fade runs at a time, and the full-level push when the session appears stands aside for it.
 - **"Are you still there?" recovery is not faded**: the level was never lowered, so play is pressed at it.
+- **Kept playing, silent, through a song** (KHost's "Keep it playing, silent"): the level steps down to silence and the
+  app plays on, next tracks included; afterwards it steps back up to full from wherever the track got to. A stop while
+  muted pauses and puts full level back. With no level to set (no audio session yet, or Linux), KHost stops it instead.
 
 ## Limitations
 
@@ -205,7 +208,7 @@ applies from the next one.
 
 ## Build from source
 
-The plugin compiles against the `KHost.Abstractions` / `KHost.Common` 0.61.0 packages, which are not on nuget.org.
+The plugin compiles against the `KHost.Abstractions` / `KHost.Common` 1.4.0 packages, which are not on nuget.org.
 Pack them into the local feed from a KHost checkout (`./build/pack-contracts.sh`, see KHost's AGENTS.md).
 
 ```bash

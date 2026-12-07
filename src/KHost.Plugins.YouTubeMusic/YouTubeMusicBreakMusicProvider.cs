@@ -46,6 +46,9 @@ public sealed class YouTubeMusicBreakMusicProvider : IBreakMusicProvider, IPlugi
 
     private static readonly TimeSpan SetupStatusLifetime = TimeSpan.FromSeconds(5);
 
+    /// <summary>How long a dispose waits for the app to pause and take its level back.</summary>
+    internal static readonly TimeSpan DisposeRestoreWait = TimeSpan.FromSeconds(2);
+
     /// <summary>The app is installed in Edge (or signed in on macOS) out of band, and nothing raises
     /// an event for it. Each check is a folder test, or one read of Edge's Preferences while the app
     /// is missing.</summary>
@@ -98,6 +101,13 @@ public sealed class YouTubeMusicBreakMusicProvider : IBreakMusicProvider, IPlugi
 
     /// <summary>The last level the mixer took; NaN until it has taken one.</summary>
     private float _applied = float.NaN;
+
+    /// <summary>Playing on at silence through a song, from a mute until the unmute or a stop.
+    /// Changed only while holding the level gate.</summary>
+    private volatile bool _muted;
+
+    /// <summary>The level the app sits at between fades: full, or silence while muted.</summary>
+    private float RestingLevel => _muted ? 0f : FullLevel;
 
     private readonly object _statusSync = new();
     private (SetupStatus Status, DateTimeOffset ReadAt)? _setupStatus;
@@ -300,6 +310,95 @@ public sealed class YouTubeMusicBreakMusicProvider : IBreakMusicProvider, IPlugi
         }
     }
 
+    /// <summary>Fades the app's own level to silence and leaves it playing there. The level from
+    /// before the mute is always full, since the app plays at full between fades.</summary>
+    /// <returns>False where there is no level to set: no backend, or no audio session yet.</returns>
+    public async Task<bool> MuteAsync(TimeSpan fadeDuration, CancellationToken cancellationToken = default)
+    {
+        if (_controller.Unavailable is not null)
+            return false;
+
+        var rampToken = await TakeLevelAsync(cancellationToken);
+
+        try
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, rampToken);
+            var steps = FadeCurve.GainSteps(fadeDuration);
+
+            // From wherever a rise cut short left it.
+            var from = float.IsNaN(_applied) ? FullLevel : _applied;
+
+            // The first set doubles as the check that the mixer can be reached at all.
+            if (!await SetLevelAsync(steps.Count > 0 ? from : 0f, cancellationToken))
+            {
+                _logger.LogInformation("YouTube Music's level cannot be set yet, so break music will be stopped instead of muted");
+                return false;
+            }
+
+            _muted = true;
+
+            try
+            {
+                foreach (var gain in steps)
+                {
+                    await _delay(FadeCurve.StepInterval, linked.Token);
+                    await SetLevelAsync(from * gain, linked.Token);
+                }
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && rampToken.IsCancellationRequested)
+            {
+                // Cut short by the next operation, which goes on from the silence set below.
+            }
+            finally
+            {
+                // Silent even when cut short: a song is starting.
+                if (_applied != 0f)
+                    await SetLevelAsync(0f, CancellationToken.None);
+            }
+
+            _logger.LogInformation("Break music muted; YouTube Music plays on at silence");
+            return true;
+        }
+        finally
+        {
+            _levelGate.Release();
+        }
+    }
+
+    /// <summary>Rises back to full from wherever the track has got to. Presses play first if it
+    /// paused while muted.</summary>
+    public async Task UnmuteAsync(TimeSpan fadeDuration, CancellationToken cancellationToken = default)
+    {
+        var rampToken = await TakeLevelAsync(cancellationToken);
+
+        try
+        {
+            // Cleared first, so a full-level retry from here aims for full.
+            _muted = false;
+
+            var session = await _controller.ReadAsync(cancellationToken);
+
+            if (session?.Playback is SessionPlayback.Paused or SessionPlayback.None)
+            {
+                await PlayRisingAsync(rampToken, cancellationToken, fadeDuration);
+                return;
+            }
+
+            var steps = FadeCurve.RiseSteps(fadeDuration);
+
+            if (steps.Count > 0 && await SetLevelAsync(0f, cancellationToken))
+                BeginRise(steps, rampToken);
+            else
+                await ApplyLevelAsync(cancellationToken);
+
+            _logger.LogInformation("Break music unmuted");
+        }
+        finally
+        {
+            _levelGate.Release();
+        }
+    }
+
     /// <summary>The host never calls this; it stays because the contract carries it.</summary>
     public Task SetVolumeAsync(float volume, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
@@ -356,6 +455,29 @@ public sealed class YouTubeMusicBreakMusicProvider : IBreakMusicProvider, IPlugi
     {
         _settingsSubscription?.Dispose();
         _setupStatusTimer?.Dispose();
+
+        if (_muted)
+            RestoreAfterMute();
+    }
+
+    /// <summary>Best effort: the host stops a muted bed before it closes, so this runs only when
+    /// it did not. Paused first, so putting the level back does not put the music into the room.</summary>
+    private void RestoreAfterMute()
+    {
+        _muted = false;
+
+        try
+        {
+            Task.Run(async () =>
+            {
+                await _controller.PauseAsync(CancellationToken.None);
+                await _controller.SetLevelAsync(FullLevel, CancellationToken.None);
+            }).Wait(DisposeRestoreWait);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not put YouTube Music's level back after a mute");
+        }
     }
 
     /// <summary>Runs on the saving thread. The profile folder decides the setup status and the playlist
@@ -566,9 +688,9 @@ public sealed class YouTubeMusicBreakMusicProvider : IBreakMusicProvider, IPlugi
     }
 
     /// <summary>Silent before play, so the first thing the room hears is the bottom of the rise.</summary>
-    private async Task<bool> PlayRisingAsync(CancellationToken rampToken, CancellationToken cancellationToken)
+    private async Task<bool> PlayRisingAsync(CancellationToken rampToken, CancellationToken cancellationToken, TimeSpan? fade = null)
     {
-        var steps = FadeCurve.RiseSteps(Fade);
+        var steps = FadeCurve.RiseSteps(fade ?? Fade);
 
         // A mixer with nothing to hold yet (Edge before its first sound) plays at the level instead.
         var rising = steps.Count > 0 && await SetLevelAsync(0f, cancellationToken);
@@ -632,10 +754,13 @@ public sealed class YouTubeMusicBreakMusicProvider : IBreakMusicProvider, IPlugi
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, rampToken);
             var faded = false;
 
+            // Already silent: nothing to fade, and the level from before the mute goes back.
+            var muted = _muted;
+
             try
             {
                 var playing = (await _controller.ReadAsync(cancellationToken))?.Playback == SessionPlayback.Playing;
-                IReadOnlyList<float> steps = playing && fade ? FadeCurve.GainSteps(Fade) : [];
+                IReadOnlyList<float> steps = playing && fade && !muted ? FadeCurve.GainSteps(Fade) : [];
 
                 // From wherever a rise cut short left it.
                 var from = float.IsNaN(_applied) ? FullLevel : _applied;
@@ -659,7 +784,8 @@ public sealed class YouTubeMusicBreakMusicProvider : IBreakMusicProvider, IPlugi
             }
             finally
             {
-                await PauseThenRestoreLevelAsync(faded);
+                _muted = false;
+                await PauseThenRestoreLevelAsync(faded || muted);
             }
         }
         finally
@@ -700,13 +826,14 @@ public sealed class YouTubeMusicBreakMusicProvider : IBreakMusicProvider, IPlugi
         if (await SetLevelAsync(FullLevel, cancellationToken))
             return;
 
-        _ = Task.Run(() => PushFullLevelAsync(firstTryNow: false), CancellationToken.None);
+        _ = Task.Run(() => PushRestingLevelAsync(firstTryNow: false), CancellationToken.None);
     }
 
-    /// <summary>Retried while the audio session has yet to appear. Stands aside for any operation
-    /// holding the level and for a running fade-in: each ends at full by itself, and a set from here
-    /// in the middle of one would jump it.</summary>
-    private async Task PushFullLevelAsync(bool firstTryNow)
+    /// <summary>Puts the app at its resting level: full, or silence while muted. Retried while the
+    /// audio session has yet to appear. Stands aside for any operation holding the level and for a
+    /// running fade-in: each ends where it should by itself, and a set from here in the middle of one
+    /// would jump it.</summary>
+    private async Task PushRestingLevelAsync(bool firstTryNow)
     {
         try
         {
@@ -723,7 +850,8 @@ public sealed class YouTubeMusicBreakMusicProvider : IBreakMusicProvider, IPlugi
                     if (!_fadeIn.IsCompleted)
                         return;
 
-                    if (await SetLevelAsync(FullLevel, CancellationToken.None))
+                    // Read at each try: a retry can outlive the call that began it, mute included.
+                    if (await SetLevelAsync(RestingLevel, CancellationToken.None))
                         return;
                 }
                 finally
@@ -809,7 +937,7 @@ public sealed class YouTubeMusicBreakMusicProvider : IBreakMusicProvider, IPlugi
 
         // Not awaited, and safe to start inline: the first try never waits on the level gate.
         if (appeared)
-            _ = PushFullLevelAsync(firstTryNow: true);
+            _ = PushRestingLevelAsync(firstTryNow: true);
     }
 
     /// <summary>Keeps playing signed out: the host is told once, and the setup button moves to the sign-in.</summary>
