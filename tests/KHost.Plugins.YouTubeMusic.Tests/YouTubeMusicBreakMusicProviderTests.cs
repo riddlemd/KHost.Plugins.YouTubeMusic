@@ -1513,4 +1513,355 @@ public class YouTubeMusicBreakMusicProviderTests
 
         Assert.Equal("Sign in to YouTube Music", provider.DescribeButton(YouTubeMusicBreakMusicProvider.SetupButton).Label);
     }
+
+    // ---- Muted through a song: the bed keeps playing at silence, then comes back up. ----
+
+    /// <summary>A provider playing at full, then muted with no fade, with the calls so far cleared.</summary>
+    private async Task<YouTubeMusicBreakMusicProvider> MutedAsync(TimeSpan? fade = null)
+    {
+        _controller.Snapshot = Playing;
+        _controller.OnCommand = command => command switch { "play" => Playing, "pause" => Paused, _ => null };
+        var provider = Build(fade: fade ?? ShortFade);
+        _controller.RaiseSessionChanged();
+
+        Assert.True(await provider.MuteAsync(NoFade));
+        _controller.Calls.Clear();
+
+        return provider;
+    }
+
+    // The host waits on this before the singer's song starts: down in steps, and never paused.
+    [Fact]
+    public async Task MuteAsync_Playing_StepsDownToSilenceAndKeepsPlaying()
+    {
+        _controller.Snapshot = Playing;
+        var provider = Build(fade: NoFade);
+
+        Assert.True(await provider.MuteAsync(ShortFade));
+
+        Assert.Equal(["level:1", "level:0.1", "level:0.01", "level:0"], _controller.Calls);
+        Assert.Equal(BreakMusicPlayback.Playing, await provider.ReadPlaybackAsync());
+    }
+
+    [Fact]
+    public async Task MuteAsync_NoFade_CutsToSilenceAtOnce()
+    {
+        _controller.Snapshot = Playing;
+        var started = _clock.Now;
+
+        Assert.True(await Build().MuteAsync(NoFade));
+
+        Assert.Equal(["level:0"], _controller.Calls);
+        Assert.Equal(started, _clock.Now);
+    }
+
+    // With no audio session to hold there is no way to silence it; the host stops it instead.
+    [Fact]
+    public async Task MuteAsync_MixerUnreachable_ReturnsFalseAndIsNotMuted()
+    {
+        _controller.Snapshot = Playing;
+        _controller.CanSetLevel = false;
+        var provider = Build();
+
+        Assert.False(await provider.MuteAsync(ShortFade));
+        Assert.Equal(["level:1"], _controller.Calls);
+
+        _controller.Calls.Clear();
+        await provider.StopAsync();
+
+        Assert.Equal(["pause"], _controller.Calls);
+    }
+
+    [Fact]
+    public async Task MuteAsync_BackendUnavailable_ReturnsFalseWithoutTouchingTheApp()
+    {
+        _controller.Snapshot = Playing;
+        _controller.Unavailable = "No backend here.";
+
+        Assert.False(await Build().MuteAsync(ShortFade));
+        Assert.Empty(_controller.Calls);
+    }
+
+    [Fact]
+    public async Task MuteAsync_UnsupportedPlatform_ReturnsFalse()
+    {
+        _breakMusic.FadeDuration.Returns(ShortFade);
+        Save(new YouTubeMusicSettings());
+        var provider = new YouTubeMusicBreakMusicProvider(
+            NullLogger<YouTubeMusicBreakMusicProvider>.Instance, _context, _options,
+            new UnsupportedYouTubeMusicController("Windows and macOS only."), _breakMusic, _broker, _flash, _clock,
+            (_, _) => Task.CompletedTask);
+
+        Assert.False(await provider.MuteAsync(ShortFade));
+    }
+
+    // The level from before the mute is full; it goes back the moment the pause lands, with no fade
+    // to wait out, since there is nothing to hear.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StopAsync_WhileMuted_PausesAndPutsTheLevelBack(bool withFade)
+    {
+        var provider = await MutedAsync();
+        var started = _clock.Now;
+
+        await provider.StopAsync(withFade ? TimeSpan.FromSeconds(2) : null);
+
+        Assert.Equal(["pause", "level:1"], _controller.Calls);
+        Assert.Equal(started, _clock.Now);
+    }
+
+    // Still thinking itself muted, it would hold the next session at silence.
+    [Fact]
+    public async Task StopAsync_WhileMuted_EndsTheMute()
+    {
+        var provider = await MutedAsync();
+        await provider.StopAsync();
+        _controller.Calls.Clear();
+
+        _controller.Snapshot = SessionSnapshot.None;
+        _clock.Advance(SessionTracker.TransientWindow + TimeSpan.FromSeconds(1));
+        _controller.RaiseSessionChanged();
+        _controller.Snapshot = Playing;
+        _controller.RaiseSessionChanged();
+
+        Assert.Equal(["level:1"], _controller.Calls);
+    }
+
+    [Fact]
+    public async Task UnmuteAsync_Playing_RisesFromSilenceWithoutPressingPlay()
+    {
+        var provider = await MutedAsync(fade: NoFade);
+
+        await provider.UnmuteAsync(ShortFade);
+        await UntilAsync(() => _controller.Calls.Count == 4);
+
+        Assert.Equal(["level:0", "level:0.01", "level:0.1", "level:1"], _controller.Calls);
+    }
+
+    [Fact]
+    public async Task UnmuteAsync_NoFade_PutsFullLevelBackAtOnce()
+    {
+        var provider = await MutedAsync();
+
+        await provider.UnmuteAsync(NoFade);
+
+        Assert.Equal(["level:1"], _controller.Calls);
+    }
+
+    // It may have paused by itself while nobody could hear it; the room is owed music again.
+    [Fact]
+    public async Task UnmuteAsync_PausedWhileMuted_PressesPlayAndRises()
+    {
+        var provider = await MutedAsync(fade: NoFade);
+        _controller.Snapshot = Paused;
+
+        await provider.UnmuteAsync(ShortFade);
+        await UntilAsync(() => _controller.Calls.Count == 5);
+
+        Assert.Equal(["level:0", "play", "level:0.01", "level:0.1", "level:1"], _controller.Calls);
+    }
+
+    [Fact]
+    public async Task UnmuteAsync_PlayRefused_PutsTheLevelBackBeforeThrowing()
+    {
+        var provider = await MutedAsync();
+        _controller.Snapshot = Paused;
+        _controller.CommandsSucceed = false;
+
+        await Assert.ThrowsAsync<KHostException>(() => provider.UnmuteAsync(ShortFade));
+
+        Assert.Equal(["level:0", "play", "level:1"], _controller.Calls);
+    }
+
+    // The retry runs after unmute returns; it must aim for full, not the silence of the mute.
+    [Fact]
+    public async Task UnmuteAsync_MixerNotReady_RetriesFullLevel()
+    {
+        var provider = await MutedAsync();
+        _controller.CanSetLevel = false;
+        var retry = new TaskCompletionSource();
+        _holdDelay = (span, _) => span == YouTubeMusicBreakMusicProvider.LevelRetry ? retry.Task : null;
+
+        await provider.UnmuteAsync(ShortFade);
+        _controller.CanSetLevel = true;
+        retry.SetResult();
+        await UntilAsync(() => _controller.Calls.Count == 3);
+
+        Assert.Equal(["level:0", "level:1", "level:1"], _controller.Calls);
+    }
+
+    // A new session takes the level Windows kept for msedge.exe; while muted, that must be silence.
+    [Fact]
+    public async Task SessionChanged_SessionAppearsWhileMuted_KeepsItSilent()
+    {
+        await MutedAsync();
+
+        _controller.Snapshot = SessionSnapshot.None;
+        _clock.Advance(SessionTracker.TransientWindow + TimeSpan.FromSeconds(1));
+        _controller.RaiseSessionChanged();
+        _controller.Snapshot = Playing;
+        _controller.RaiseSessionChanged();
+
+        Assert.Equal(["level:0"], _controller.Calls);
+    }
+
+    [Fact]
+    public async Task SessionChanged_NextTrackWhileMuted_LeavesItSilent()
+    {
+        var provider = await MutedAsync();
+
+        _controller.Snapshot = Playing with { Title = "Temptation" };
+        _controller.RaiseSessionChanged();
+
+        Assert.Empty(_controller.Calls);
+        Assert.Equal("Temptation", provider.CurrentTrack!.Title);
+        Assert.Equal(BreakMusicPlayback.Playing, await provider.ReadPlaybackAsync());
+    }
+
+    // "Are you still there?" during a song: play is pressed, and the level stays where the mute left it.
+    [Fact]
+    public async Task SessionChanged_PausedByItselfWhileMuted_PressesPlayAtSilence()
+    {
+        await MutedAsync();
+
+        _controller.Snapshot = Paused;
+        _controller.RaiseSessionChanged();
+
+        Assert.Equal(["play"], _controller.Calls);
+    }
+
+    // A full-level retry left over from the start must not undo the mute when it next tries.
+    [Fact]
+    public async Task StartAsync_MixerNotReadyThenMuted_TheRetryKeepsItSilent()
+    {
+        _controller.Snapshot = Playing;
+        _controller.CanSetLevel = false;
+        var retry = new TaskCompletionSource();
+        _holdDelay = (span, _) => span == YouTubeMusicBreakMusicProvider.LevelRetry ? retry.Task : null;
+        var provider = Build();
+
+        Assert.True(await provider.StartAsync());
+        _controller.CanSetLevel = true;
+        Assert.True(await provider.MuteAsync(NoFade));
+        retry.SetResult();
+        await UntilAsync(() => _controller.Calls.Count == 3);
+        await Task.Delay(50);
+
+        Assert.Equal(["level:1", "level:0", "level:0"], _controller.Calls);
+    }
+
+    [Fact]
+    public async Task MuteAsync_DuringTheFadeIn_CutsItShortAndFadesFromWhereItGot()
+    {
+        _controller.Snapshot = Paused;
+        _controller.OnCommand = command => command switch { "play" => Playing, "pause" => Paused, _ => null };
+        var provider = Build(fade: ShortFade);
+        HoldFadeStep(2);
+
+        await provider.ResumeAsync();
+        Assert.True(await provider.MuteAsync(ShortFade));
+
+        Assert.Equal(
+            ["level:0", "play", "level:0.01", "level:0.01", "level:0.001", "level:0", "level:0"],
+            _controller.Calls);
+    }
+
+    [Fact]
+    public async Task UnmuteAsync_DuringTheMuteFade_LetsTheMuteLandThenRisesToFull()
+    {
+        _controller.Snapshot = Playing;
+        var provider = Build(fade: ShortFade);
+        HoldFadeStep(2);
+
+        var muting = provider.MuteAsync(ShortFade);
+        await UntilAsync(() => _controller.Calls.Count == 2);
+        await provider.UnmuteAsync(ShortFade);
+        Assert.True(await muting);
+        await UntilAsync(() => _controller.Calls.Count == 7);
+
+        Assert.Equal(
+            ["level:1", "level:0.1", "level:0", "level:0", "level:0.01", "level:0.1", "level:1"],
+            _controller.Calls);
+    }
+
+    // Cut short, it still ends silent and muted, so the stop that follows puts the level back.
+    [Fact]
+    public async Task MuteAsync_CancelledMidFade_EndsSilentAndAStopPutsTheLevelBack()
+    {
+        _controller.Snapshot = Playing;
+        _controller.OnCommand = command => command == "pause" ? Paused : null;
+        using var cancel = new CancellationTokenSource();
+        _onDelay = _ => cancel.Cancel();
+        var provider = Build();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => provider.MuteAsync(ShortFade, cancel.Token));
+        Assert.Equal(["level:1", "level:0"], _controller.Calls);
+
+        _onDelay = null;
+        _controller.Calls.Clear();
+        await provider.StopAsync();
+
+        Assert.Equal(["pause", "level:1"], _controller.Calls);
+    }
+
+    [Fact]
+    public async Task StopAsync_DuringTheUnmuteRise_FadesFromWhereItGotAndRestoresFull()
+    {
+        var provider = await MutedAsync();
+        HoldFadeStep(2);
+
+        await provider.UnmuteAsync(ShortFade);
+
+        // Bounded: with no rise to cut short, the held step would be the stop's own.
+        await provider.StopAsync(TimeSpan.FromSeconds(2)).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(
+            ["level:0", "level:0.01", "level:0.01", "level:0.001", "level:0", "level:0", "pause", "level:1"],
+            _controller.Calls);
+    }
+
+    // The host stops a muted bed before it closes; this is the net if it never got to.
+    [Fact]
+    public async Task Dispose_WhileMuted_PausesAndPutsTheLevelBack()
+    {
+        var provider = await MutedAsync();
+
+        provider.Dispose();
+
+        Assert.Equal(["pause", "level:1"], _controller.Calls);
+    }
+
+    // A full-level retry still waiting when the plugin goes must not take the level back down.
+    [Fact]
+    public async Task Dispose_WhileMuted_EndsTheMuteForALateRetry()
+    {
+        _controller.Snapshot = Playing;
+        _controller.CanSetLevel = false;
+        var retry = new TaskCompletionSource();
+        _holdDelay = (span, _) => span == YouTubeMusicBreakMusicProvider.LevelRetry ? retry.Task : null;
+        var provider = Build();
+        Assert.True(await provider.StartAsync());
+        _controller.CanSetLevel = true;
+        Assert.True(await provider.MuteAsync(NoFade));
+        _controller.Calls.Clear();
+
+        provider.Dispose();
+        retry.SetResult();
+        await UntilAsync(() => _controller.Calls.Count == 3);
+
+        Assert.Equal(["pause", "level:1", "level:1"], _controller.Calls);
+    }
+
+    [Fact]
+    public async Task Dispose_AfterUnmute_LeavesTheAppAlone()
+    {
+        var provider = await MutedAsync();
+        await provider.UnmuteAsync(NoFade);
+        _controller.Calls.Clear();
+
+        provider.Dispose();
+
+        Assert.Empty(_controller.Calls);
+    }
 }
