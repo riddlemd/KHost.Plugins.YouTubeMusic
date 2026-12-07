@@ -205,7 +205,7 @@ applies from the next one.
 
 ## Build from source
 
-The plugin compiles against the `KHost.Abstractions` / `KHost.Common` 0.61.0 packages, which are not on nuget.org.
+The plugin compiles against the `KHost.Abstractions` / `KHost.Common` 1.4.0 packages, which are not on nuget.org.
 Pack them into the local feed from a KHost checkout (`./build/pack-contracts.sh`, see KHost's AGENTS.md).
 
 ```bash

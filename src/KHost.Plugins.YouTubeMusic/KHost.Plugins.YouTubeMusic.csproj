@@ -59,9 +59,9 @@
   <ItemGroup>
     <!-- Not ExcludeAssets="runtime": the package's own build/ targets already keep both out of this
          plugin's output, and excluding runtime here would strip them from the test project too. -->
-    <PackageReference Include="KHost.Abstractions" Version="0.61.0" />
-    <PackageReference Include="KHost.Common" Version="0.61.0" />
-    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.7" />
+    <PackageReference Include="KHost.Abstractions" Version="1.4.0" />
+    <PackageReference Include="KHost.Common" Version="1.4.0" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.13" />
   </ItemGroup>
 
   <ItemGroup>
