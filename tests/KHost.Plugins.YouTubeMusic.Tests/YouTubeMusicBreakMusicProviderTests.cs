@@ -1829,6 +1829,10 @@ public class YouTubeMusicBreakMusicProviderTests
 
         provider.Dispose();
 
+        // Dispose waits a bounded time for the restore and then lets it finish on its own. In a
+        // full parallel run the thread pool can take longer than that to start it, so wait for
+        // the calls rather than assume they landed inside Dispose.
+        await UntilAsync(() => _controller.Calls.Count >= 2);
         Assert.Equal(["pause", "level:1"], _controller.Calls);
     }
 
